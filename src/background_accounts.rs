@@ -72,7 +72,7 @@ fn accounts_to_listen(
     }
     saved
         .into_iter()
-        .filter(|a| a.uin != connected_uin && account_manager::is_safe_uin(&a.uin))
+        .filter(|a| !a.is_expired && a.uin != connected_uin && account_manager::is_safe_uin(&a.uin))
         .collect()
 }
 
@@ -180,7 +180,7 @@ async fn listen(account: AccountProfile, sink: ActivitySink) {
         }
     };
     let has_cookie = session.zpw_sek.as_deref().is_some_and(|s| !s.is_empty());
-    if session.login.is_none() || !has_cookie {
+    if session.login.is_none() || !has_cookie || session.is_expired_marked() {
         tokio::time::sleep(Duration::from_secs(START_RETRY_SECS)).await;
         return;
     }
