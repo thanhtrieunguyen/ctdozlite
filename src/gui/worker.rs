@@ -16,6 +16,19 @@ pub(super) fn session_matches_active(s: &Session) -> bool {
     !uin.is_empty() && uin == crate::account_manager::active_uin()
 }
 
+fn mark_session_expired_and_logout(sl: &mut Session) -> bool {
+    let Some(uin) = sl.login.as_ref().map(|l| l.uin.clone()) else {
+        return false;
+    };
+    sl.mark_expired();
+    let _ = sl.save_to_file("session.json");
+    if !uin.is_empty() {
+        let _ = crate::account_manager::save_current_account_snapshot(&uin);
+    }
+    sl.logout();
+    true
+}
+
 /// Download, decrypt, and import a single Sync V2 message batch (`batchType == 1`),
 /// releasing `inflight` before computing final completion status.
 async fn process_sync_v2_msg_batch(
@@ -3160,6 +3173,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             .await;
                         }
                         WorkerCmd::SwitchAccount { target_uin } => {
+                            if crate::account_manager::is_saved_account_expired(&target_uin) {
+                                let _ = gui_tx.send(GuiEvent::StatusUpdate(
+                                    "Phiên đăng nhập của tài khoản này đã hết hạn — vui lòng quét mã QR để đăng nhập lại".into(),
+                                ));
+                                egui_ctx.request_repaint();
+                                continue;
+                            }
                             if let Some(operation) = backup_operation.take() {
                                 operation.cancel();
                             }
@@ -3187,6 +3207,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 crate::history_sync::reset_for_account_switch();
                                 let mut s = session.lock().await;
                                 if s.load_from_file("session.json").is_ok() {
+                                    if s.is_expired_marked() {
+                                        s.logout();
+                                        let _ = gui_tx.send(GuiEvent::StatusUpdate(
+                                            "Phiên đăng nhập của tài khoản này đã hết hạn — vui lòng quét mã QR để đăng nhập lại".into(),
+                                        ));
+                                        egui_ctx.request_repaint();
+                                        continue;
+                                    }
                                     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
                                     let name = s.login.as_ref().map(|l| l.display_name.clone()).unwrap_or_default();
                                     let ava = s.login.as_ref().and_then(|l| if l.avatar.is_empty() { None } else { Some(l.avatar.clone()) });
@@ -3976,12 +4004,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             // readable until a new login replaces the file (#21).
                                             {
                                                 let mut sl = session_clone.lock().await;
-                                                if sl.login.is_none() {
+                                                if !mark_session_expired_and_logout(&mut sl) {
                                                     return;
                                                 }
-                                                sl.mark_expired();
-                                                let _ = sl.save_to_file("session.json");
-                                                sl.logout();
                                             }
                                             if !QR_LOGIN_ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst) {
                                                 let _ = gui_tx_clone.send(GuiEvent::SessionExpired(
@@ -4286,14 +4311,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 }
                                                 let should_request_qr = {
                                                     let mut sl = session_clone.lock().await;
-                                                    if sl.login.is_none() {
-                                                        false
-                                                    } else {
-                                                        sl.mark_expired();
-                                                        let _ = sl.save_to_file("session.json");
-                                                        sl.logout();
-                                                        true
-                                                    }
+                                                    mark_session_expired_and_logout(&mut sl)
                                                 };
                                                 if should_request_qr
                                                     && !QR_LOGIN_ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -5553,14 +5571,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             {
                                                 let had_login = {
                                                     let mut sl = session_clone.lock().await;
-                                                    if sl.login.is_none() {
-                                                        false
-                                                    } else {
-                                                        sl.mark_expired();
-                                                        let _ = sl.save_to_file("session.json");
-                                                        sl.logout();
-                                                        true
-                                                    }
+                                                    mark_session_expired_and_logout(&mut sl)
                                                 };
                                                 if had_login
                                                     && !QR_LOGIN_ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -6100,14 +6111,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             {
                                                 let had_login = {
                                                     let mut sl = session_clone.lock().await;
-                                                    if sl.login.is_none() {
-                                                        false
-                                                    } else {
-                                                        sl.mark_expired();
-                                                        let _ = sl.save_to_file("session.json");
-                                                        sl.logout();
-                                                        true
-                                                    }
+                                                    mark_session_expired_and_logout(&mut sl)
                                                 };
                                                 if had_login
                                                     && !QR_LOGIN_ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst)

@@ -17,6 +17,9 @@ pub struct AccountProfile {
     pub avatar: Option<String>,
     pub last_active_ts: i64,
     pub is_current: bool,
+    /// True when the saved session snapshot was already marked expired by the server.
+    #[serde(default)]
+    pub is_expired: bool,
 }
 
 impl AccountProfile {
@@ -380,9 +383,30 @@ pub fn wipe_all_saved_session_credentials() -> Result<usize> {
     wipe_all_saved_session_credentials_in(Path::new("."))
 }
 
-/// List all saved accounts in the `accounts/` directory.
-pub fn list_saved_accounts(current_uin: &str) -> Vec<AccountProfile> {
-    let dir = accounts_dir();
+/// True when a parsed session snapshot JSON has a non-null `expired_at` marker.
+fn snapshot_json_is_expired(val: &serde_json::Value) -> bool {
+    val.get("expired_at").is_some_and(|v| !v.is_null())
+}
+
+/// True when the saved snapshot `accounts/<uin>.json` under `data_dir` is marked expired.
+pub fn is_saved_account_expired_in(data_dir: &Path, uin: &str) -> bool {
+    if !is_safe_uin(uin) {
+        return false;
+    }
+    let path = session_snapshot_path_in(data_dir, uin);
+    crate::session_vault::read_session_value(&path)
+        .ok()
+        .is_some_and(|val| snapshot_json_is_expired(&val))
+}
+
+/// True when the saved snapshot `accounts/<uin>.json` in the active data directory is marked expired.
+pub fn is_saved_account_expired(uin: &str) -> bool {
+    is_saved_account_expired_in(Path::new("."), uin)
+}
+
+/// List all saved accounts in `<data_dir>/accounts/`.
+pub fn list_saved_accounts_in(data_dir: &Path, current_uin: &str) -> Vec<AccountProfile> {
+    let dir = accounts_dir_in(data_dir);
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return out;
@@ -417,6 +441,7 @@ pub fn list_saved_accounts(current_uin: &str) -> Vec<AccountProfile> {
                                 .and_then(|v| v.as_str())
                                 .map(str::to_string);
                             let is_current = uin == current_uin;
+                            let is_expired = snapshot_json_is_expired(&val);
                             let last_active_ts = entry
                                 .metadata()
                                 .and_then(|m| m.modified())
@@ -431,6 +456,7 @@ pub fn list_saved_accounts(current_uin: &str) -> Vec<AccountProfile> {
                                 avatar,
                                 last_active_ts,
                                 is_current,
+                                is_expired,
                             });
                         }
                 }
@@ -439,6 +465,11 @@ pub fn list_saved_accounts(current_uin: &str) -> Vec<AccountProfile> {
     }
     out.sort_by(|a, b| b.last_active_ts.cmp(&a.last_active_ts));
     out
+}
+
+/// List all saved accounts in the `accounts/` directory.
+pub fn list_saved_accounts(current_uin: &str) -> Vec<AccountProfile> {
+    list_saved_accounts_in(Path::new("."), current_uin)
 }
 
 /// Remove legacy root cache/DB files under `data_dir` (`threads_cache.json`, `zalo_history.db`
@@ -580,31 +611,45 @@ pub fn sync_background_account_snapshot(uin: &str, epoch_at_read: u64) -> Result
     )
 }
 
-/// Switch to a target account:
-/// 1. Saves current account's `session.json` snapshot (if `session.json` matches `current_uin`)
-/// 2. Removes stale root `threads_cache.json` / `zalo_history.db` so accounts stay strictly isolated
-/// 3. Restores `accounts/<target_uin>.json` into `session.json`
-pub fn switch_to_account(current_uin: &str, target_uin: &str) -> Result<()> {
+/// Switch to a target account under `data_dir`, refusing snapshots already marked expired so
+/// an expired saved session cannot overwrite `session.json` or bounce the user through the UI.
+pub fn switch_to_account_in(data_dir: &Path, current_uin: &str, target_uin: &str) -> Result<()> {
     if !is_safe_uin(target_uin) {
         anyhow::bail!("Target UIN không hợp lệ");
     }
-    if is_safe_uin(current_uin) {
-        let _ = save_current_account_snapshot(current_uin);
-    }
-    remove_legacy_shared_caches();
-
-    let target_session = session_snapshot_path(target_uin);
+    let target_session = session_snapshot_path_in(data_dir, target_uin);
     if !target_session.exists() {
         anyhow::bail!("Không tìm thấy dữ liệu phiên của tài khoản {target_uin}");
     }
     let raw = std::fs::read_to_string(&target_session)?;
     let opened = crate::session_vault::open_session_json(&raw)?;
+    if serde_json::from_str::<serde_json::Value>(opened.plaintext.as_str())
+        .ok()
+        .is_some_and(|val| snapshot_json_is_expired(&val))
+    {
+        anyhow::bail!("Phiên đăng nhập của tài khoản này đã hết hạn — vui lòng quét mã QR để đăng nhập lại");
+    }
+    if is_safe_uin(current_uin) {
+        let _wipe_guard = lock_credential_wipe();
+        let _ = save_current_account_snapshot_unlocked(data_dir, current_uin);
+    }
+    remove_legacy_shared_caches_in(data_dir);
     let out_bytes = if opened.was_legacy_plaintext {
         crate::session_vault::seal_session_json(opened.plaintext.as_bytes())?
     } else {
         raw.into_bytes()
     };
-    crate::data_dir::write_private_atomic(Path::new("session.json"), &out_bytes)?;
+    crate::data_dir::write_private_atomic(&data_dir.join("session.json"), &out_bytes)?;
+    Ok(())
+}
+
+/// Switch to a target account:
+/// 1. Rejects missing or expired target snapshots before mutating the current session
+/// 2. Saves current account's `session.json` snapshot (if `session.json` matches `current_uin`)
+/// 3. Removes stale root `threads_cache.json` / `zalo_history.db` so accounts stay strictly isolated
+/// 4. Restores `accounts/<target_uin>.json` into `session.json`
+pub fn switch_to_account(current_uin: &str, target_uin: &str) -> Result<()> {
+    switch_to_account_in(Path::new("."), current_uin, target_uin)?;
     set_active_uin(target_uin);
     Ok(())
 }

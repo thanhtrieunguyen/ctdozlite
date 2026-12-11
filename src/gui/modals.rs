@@ -438,7 +438,7 @@ impl ZaloGuiApp {
                             if is_current {
                                 ui.painter()
                                     .rect_filled(row, Rounding::same(8.0), pal.bg_selected);
-                            } else if resp.hovered() {
+                            } else if !acc.is_expired && resp.hovered() {
                                 ui.painter()
                                     .rect_filled(row, Rounding::same(8.0), pal.bg_input);
                             }
@@ -474,6 +474,14 @@ impl ZaloGuiApp {
                                     FontId::proportional(13.0),
                                     pal.accent_online,
                                 );
+                            } else if acc.is_expired {
+                                ui.painter().text(
+                                    Pos2::new(row.right() - 10.0, row.center().y),
+                                    egui::Align2::RIGHT_CENTER,
+                                    "Hết hạn",
+                                    FontId::proportional(10.5),
+                                    pal.text_muted,
+                                );
                             } else if unread > 0 {
                                 let label = if unread > 99 {
                                     "99+".to_string()
@@ -495,13 +503,18 @@ impl ZaloGuiApp {
                                     Color32::WHITE,
                                 );
                             }
-                            if !is_current
-                                && resp
+                            if !is_current {
+                                if acc.is_expired {
+                                    resp.on_hover_text(
+                                        "Phiên đăng nhập đã hết hạn — hãy đăng nhập lại bằng mã QR",
+                                    );
+                                } else if resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
                                     .on_hover_text("Chuyển sang tài khoản này")
                                     .clicked()
-                            {
-                                switch_target = Some(acc.uin.clone());
+                                {
+                                    switch_target = Some(acc.uin.clone());
+                                }
                             }
                         }
                         {
@@ -2600,7 +2613,16 @@ impl ZaloGuiApp {
                                                                     if ui.add(del_btn).on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Xoá tài khoản này khỏi danh sách lưu").clicked() {
                                                                         delete_target = Some(acc.uin.clone());
                                                                     }
-                                                                    if settings_btn_accent(
+                                                                    if acc.is_expired {
+                                                                        ui.label(
+                                                                            RichText::new("Hết hạn")
+                                                                                .size(11.5)
+                                                                                .color(pal.text_muted),
+                                                                        )
+                                                                        .on_hover_text(
+                                                                            "Phiên đăng nhập đã hết hạn — hãy đăng nhập lại bằng mã QR",
+                                                                        );
+                                                                    } else if settings_btn_accent(
                                                                         ui,
                                                                         format!("{} Chuyển sang", lucide::REFRESH),
                                                                         pal,
@@ -9847,8 +9869,13 @@ impl ZaloGuiApp {
                             .strong(),
                     );
                     ui.add_space(2.0);
+                    let subtitle = if saved.iter().all(|a| a.is_expired) {
+                        "Phiên đã lưu đã hết hạn — quét mã QR phía trên để đăng nhập lại"
+                    } else {
+                        "Chọn để đăng nhập nhanh không cần quét lại mã QR"
+                    };
                     ui.label(
-                        RichText::new("Chọn để đăng nhập nhanh không cần quét lại mã QR")
+                        RichText::new(subtitle)
                             .size(11.5)
                             .color(pal.text_secondary),
                     );
@@ -9921,22 +9948,33 @@ impl ZaloGuiApp {
                                                 delete_uin = Some(acc.uin.clone());
                                             }
 
-                                            let login_btn = egui::Button::new(
-                                                RichText::new("Đăng nhập")
-                                                    .size(12.0)
-                                                    .color(pal.primary_fg)
-                                                    .strong(),
-                                            )
-                                            .fill(pal.primary)
-                                            .rounding(Rounding::same(6.0))
-                                            .min_size(Vec2::new(82.0, 28.0));
-                                            if ui
-                                                .add(login_btn)
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .on_hover_text("Đăng nhập ngay bằng phiên đã lưu")
-                                                .clicked()
-                                            {
-                                                switch_to_uin = Some(acc.uin.clone());
+                                            if acc.is_expired {
+                                                ui.label(
+                                                    RichText::new("Hết hạn — quét QR")
+                                                        .size(11.2)
+                                                        .color(pal.text_muted),
+                                                )
+                                                .on_hover_text(
+                                                    "Phiên đăng nhập đã hết hạn trên máy chủ Zalo — hãy quét mã QR phía trên để đăng nhập lại",
+                                                );
+                                            } else {
+                                                let login_btn = egui::Button::new(
+                                                    RichText::new("Đăng nhập")
+                                                        .size(12.0)
+                                                        .color(pal.primary_fg)
+                                                        .strong(),
+                                                )
+                                                .fill(pal.primary)
+                                                .rounding(Rounding::same(6.0))
+                                                .min_size(Vec2::new(82.0, 28.0));
+                                                if ui
+                                                    .add(login_btn)
+                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                    .on_hover_text("Đăng nhập ngay bằng phiên đã lưu")
+                                                    .clicked()
+                                                {
+                                                    switch_to_uin = Some(acc.uin.clone());
+                                                }
                                             }
                                         },
                                     );

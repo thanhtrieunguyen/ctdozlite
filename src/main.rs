@@ -486,6 +486,14 @@ fn main() -> Result<()> {
                 if let Err(e) = s.save_to_file("session.json") {
                     eprintln!("! Không ghi được dấu hết hạn vào session.json: {e}");
                 }
+                if let Some(uin) = s
+                    .login
+                    .as_ref()
+                    .map(|l| l.uin.as_str())
+                    .filter(|u| !u.is_empty())
+                {
+                    let _ = account_manager::save_current_account_snapshot(uin);
+                }
                 session_restored = false;
             }
             session::SessionStatus::Unreachable => {
