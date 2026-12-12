@@ -178,7 +178,16 @@ pub struct StoredThread {
 /// metadata or original text from this row (gui.rs:1908).
 pub const VANISH_TOMBSTONE_JSON: &str = r#"{"vanished":true}"#;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
+
+/// Normalize a Unix timestamp to milliseconds (13-digit scale).
+pub fn normalize_ts_ms(ts: i64) -> i64 {
+    if ts > 0 && ts < 100_000_000_000 {
+        ts.saturating_mul(1000)
+    } else {
+        ts
+    }
+}
 
 #[derive(Deserialize)]
 struct ImportedSnapshotMessage {
@@ -416,7 +425,13 @@ impl MessageStore {
             [],
             |row| row.get(0),
         )?;
-        if table_exists && user_ver >= SCHEMA_VERSION {
+        let has_cli_col: bool = table_exists
+            && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'cli_msg_id')",
+                [],
+                |row| row.get(0),
+            )?;
+        if table_exists && has_cli_col && user_ver >= SCHEMA_VERSION {
             return Ok(());
         }
 
@@ -476,6 +491,8 @@ impl MessageStore {
         Self::ensure_script_schema(conn)?;
         if user_ver < SCHEMA_VERSION {
             Self::migrate_backup_schema(conn)?;
+        } else if !has_cli_col {
+            Self::repair_v8_schema(conn)?;
         }
 
         Ok(())
@@ -541,26 +558,21 @@ impl MessageStore {
                 )?;
             }
             if version < 8 {
+                Self::ensure_v8_schema_and_heal(conn)?;
+                conn.pragma_update(None, "user_version", 8)?;
+            }
+            if version < 9 {
+                // Local pre-0.1.7 builds also used user_version 8 for ms timestamp normalization,
+                // so ensure upstream v0.1.7 v8 columns/tables exist when upgrading from 8 -> 9.
+                Self::ensure_v8_schema_and_heal(conn)?;
                 conn.execute_batch(
-                    "CREATE TABLE IF NOT EXISTS storage_meta (
-                        key TEXT PRIMARY KEY,
-                        value TEXT NOT NULL
-                    );",
+                    "UPDATE messages SET ts = ts * 1000 WHERE ts > 0 AND ts < 100000000000;
+                     UPDATE threads SET last_ts = last_ts * 1000 WHERE last_ts > 0 AND last_ts < 100000000000;
+                     UPDATE threads SET last_ts = MAX(
+                         COALESCE(last_ts, 0),
+                         COALESCE((SELECT MAX(ts) FROM messages WHERE messages.thread_id = threads.thread_id), 0)
+                     );",
                 )?;
-                let has_cli_col: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'cli_msg_id')",
-                    [],
-                    |row| row.get(0),
-                )?;
-                if !has_cli_col {
-                    conn.execute_batch(
-                        "ALTER TABLE messages ADD COLUMN cli_msg_id TEXT NOT NULL DEFAULT ''",
-                    )?;
-                }
-                conn.execute_batch(
-                    "CREATE INDEX IF NOT EXISTS idx_messages_thread_cli ON messages(thread_id, cli_msg_id) WHERE cli_msg_id != '';",
-                )?;
-                Self::heal_v8_duplicates_and_senders(conn)?;
                 conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             Ok(())
@@ -571,6 +583,45 @@ impl MessageStore {
                 let _ = conn.execute_batch("ROLLBACK");
                 return Err(error);
             }
+        }
+        Ok(())
+    }
+
+    fn repair_v8_schema(conn: &Connection) -> Result<()> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let repair = Self::ensure_v8_schema_and_heal(conn);
+        match repair {
+            Ok(()) => conn.execute_batch("COMMIT")?,
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_v8_schema_and_heal(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS storage_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );",
+        )?;
+        let has_cli_col: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'cli_msg_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_cli_col {
+            conn.execute_batch(
+                "ALTER TABLE messages ADD COLUMN cli_msg_id TEXT NOT NULL DEFAULT ''",
+            )?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_messages_thread_cli ON messages(thread_id, cli_msg_id) WHERE cli_msg_id != '';",
+        )?;
+        if !has_cli_col {
+            Self::heal_v8_duplicates_and_senders(conn)?;
         }
         Ok(())
     }
@@ -2236,6 +2287,7 @@ impl MessageStore {
             }
         }
 
+        let norm_ts = normalize_ts_ms(msg.ts);
         let rows = conn.execute(
             "INSERT OR IGNORE INTO messages (msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json, cli_msg_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -2246,7 +2298,7 @@ impl MessageStore {
                 msg.sender_name,
                 msg.text,
                 msg.msg_type,
-                msg.ts,
+                norm_ts,
                 if msg.is_outgoing { 1 } else { 0 },
                 insert_raw_json,
                 &incoming_cli,
@@ -2337,10 +2389,11 @@ impl MessageStore {
                                  THEN '[Đã thu hồi] ' || ?4
                              WHEN TRIM(?4) != '' THEN ?4
                              ELSE text
-                         END
+                         END,
+                         ts = CASE WHEN COALESCE(ts, 0) <= 0 AND ?6 > 0 THEN ?6 ELSE ts END
                      WHERE msg_id = ?3 AND thread_id = ?5
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
-                    params![merged_raw, msg.msg_type, &target_msg_id, msg.text, msg.thread_id],
+                    params![merged_raw, msg.msg_type, &target_msg_id, msg.text, msg.thread_id, norm_ts],
                 )?;
             } else if trimmed.starts_with("[Đã thu hồi]") {
                 conn.execute(
@@ -2354,6 +2407,12 @@ impl MessageStore {
                      WHERE msg_id = ?1 AND thread_id = ?3
                        AND raw_json NOT LIKE '%\"vanished\":true%'",
                     params![&target_msg_id, msg.text, msg.thread_id],
+                )?;
+            } else if norm_ts > 0 {
+                conn.execute(
+                    "UPDATE messages SET ts = ?1
+                     WHERE msg_id = ?2 AND thread_id = ?3 AND COALESCE(ts, 0) <= 0",
+                    params![norm_ts, &target_msg_id, &msg.thread_id],
                 )?;
             }
             if !is_tombstone && !msg.sender_name.trim().is_empty() {
@@ -2732,7 +2791,7 @@ impl MessageStore {
                  SELECT msg_id, thread_id, sender_id, sender_name, text, msg_type, ts, is_outgoing, raw_json
                  FROM messages
                  WHERE thread_id = ?1
-                 ORDER BY ts DESC
+                 ORDER BY ts DESC, rowid DESC
                  LIMIT ?2
              ) ORDER BY ts ASC",
         )?;
@@ -3094,7 +3153,7 @@ impl MessageStore {
         let mut latest = self.conn.prepare(
             "SELECT msg_id, COALESCE(sender_id, ''), COALESCE(sender_name, ''),
                     COALESCE(substr(text, 1, 512), ''), ts, COALESCE(is_outgoing, 0)
-             FROM messages WHERE thread_id = ?1 ORDER BY ts DESC LIMIT 1",
+             FROM messages WHERE thread_id = ?1 ORDER BY ts DESC, rowid DESC LIMIT 1",
         )?;
         for thread in threads {
             let row = latest
@@ -4013,7 +4072,7 @@ impl From<&ChatMessage> for StoredMessage {
             sender_name: clean_sender_name,
             text: m.text.clone(),
             msg_type,
-            ts: m.ts,
+            ts: normalize_ts_ms(m.ts),
             is_outgoing: m.is_outgoing,
             raw_json,
         }
@@ -4116,10 +4175,10 @@ fn persist_threads_inner(
         let last_ts = t
             .messages
             .iter()
-            .map(|m| m.ts)
+            .map(|m| normalize_ts_ms(m.ts))
             .max()
             .unwrap_or(0)
-            .max(t.presentation.last_message_ts);
+            .max(normalize_ts_ms(t.presentation.last_message_ts));
         let st = StoredThread {
             thread_id: t.id.clone(),
             name: t.name.clone(),

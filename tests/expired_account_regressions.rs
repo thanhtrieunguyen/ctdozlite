@@ -122,9 +122,11 @@ fn switch_to_account_succeeds_when_target_is_not_expired() {
     let err_or_ok = switch_to_account_in(dir.path(), "300001", "300002");
     assert!(err_or_ok.is_ok(), "expected valid switch, got: {err_or_ok:?}");
 
-    let restored =
+    let restored_raw =
         std::fs::read_to_string(dir.path().join("session.json")).expect("read restored session");
-    assert!(restored.contains("\"300002\""));
+    let restored = zalo_rust::session_vault::open_session_json(&restored_raw)
+        .expect("decrypt restored session");
+    assert!(restored.plaintext.contains("\"300002\""));
 }
 
 #[test]

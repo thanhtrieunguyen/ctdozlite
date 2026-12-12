@@ -890,6 +890,7 @@ pub enum GuiEvent {
     /// The Windows settings worker finished processing queued writes before exit.
     #[cfg(windows)]
     SettingsFlushed,
+    ThreadsFlushed,
     MessageSent {
         client_message_id: String,
         thread_id: String,
@@ -2698,6 +2699,9 @@ pub struct ZaloGuiApp {
     windows_quit_deadline_secs: Option<f64>,
     #[cfg(windows)]
     windows_quit_ready: bool,
+    #[cfg(windows)]
+    windows_settings_flushed: bool,
+    windows_threads_flushed: bool,
     settings_modal_open: bool,
     backup_file: Option<std::path::PathBuf>,
     backup_key: zeroize::Zeroizing<String>,
@@ -2705,6 +2709,12 @@ pub struct ZaloGuiApp {
     backup_status: String,
     settings_tab: SettingsTab,
     storage_media_expanded: bool,
+    relocate_storage_modal_open: bool,
+    relocate_drive_options: Vec<crate::storage_manager::DriveOption>,
+    relocate_selected_drive_idx: usize,
+    relocate_in_progress: bool,
+    relocate_error: Option<String>,
+    relocate_result_rx: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     notification_authorization: crate::native_notifications::AuthorizationState,
     settings: AppSettings,
     update_checking: bool,
@@ -2990,8 +3000,7 @@ impl ZaloGuiApp {
                     .collect(),
             );
         }
-        let selected_thread_index =
-            startup_selected_thread_index(&threads, &loaded_settings.hidden_threads).unwrap_or(0);
+        let selected_thread_index = usize::MAX;
         let startup_sched_db = crate::store::db_path_for_account(&user_uin);
         let cfg_res = crate::app_lock::AppLockConfig::load_default();
         let has_creds = crate::account_manager::has_any_saved_credentials();
@@ -3178,6 +3187,9 @@ impl ZaloGuiApp {
             windows_quit_deadline_secs: None,
             #[cfg(windows)]
             windows_quit_ready: false,
+            #[cfg(windows)]
+            windows_settings_flushed: false,
+            windows_threads_flushed: false,
             settings_modal_open: false,
             backup_file: None,
             backup_key: zeroize::Zeroizing::new(String::new()),
@@ -3185,6 +3197,12 @@ impl ZaloGuiApp {
             backup_status: String::new(),
             settings_tab: SettingsTab::General,
             storage_media_expanded: false,
+            relocate_storage_modal_open: false,
+            relocate_drive_options: Vec::new(),
+            relocate_selected_drive_idx: 0,
+            relocate_in_progress: false,
+            relocate_error: None,
+            relocate_result_rx: None,
             notification_authorization: Default::default(),
             settings: loaded_settings,
             update_checking: false,
@@ -4961,7 +4979,12 @@ impl ZaloGuiApp {
         while let Ok(event) = self.event_rx.try_recv() {
             #[cfg(windows)]
             if self.windows_quit_deadline_secs.is_some()
-                && !matches!(&event, GuiEvent::SettingsSaveFailed | GuiEvent::SettingsFlushed)
+                && !matches!(
+                    &event,
+                    GuiEvent::SettingsSaveFailed
+                        | GuiEvent::SettingsFlushed
+                        | GuiEvent::ThreadsFlushed
+                )
             {
                 continue;
             }
@@ -5291,7 +5314,7 @@ impl ZaloGuiApp {
                         self.reminder_due_pending.clear();
                         self.incoming_popup = None;
                         self.reaction_inbox = crate::reactions::ReactionInbox::default();
-                        self.selected_thread_index = 0;
+                        self.selected_thread_index = usize::MAX;
                         self.refresh_scheduled_items();
                         self.refresh_saved_items();
                         self.publish_known_threads();
@@ -5325,8 +5348,19 @@ impl ZaloGuiApp {
                 GuiEvent::SettingsSaveFailed => self.show_toast("Không thể lưu cài đặt."),
                 #[cfg(windows)]
                 GuiEvent::SettingsFlushed => {
-                    self.finish_windows_quit(ctx);
-                    break;
+                    self.windows_settings_flushed = true;
+                    if self.windows_threads_flushed {
+                        self.finish_windows_quit(ctx);
+                        break;
+                    }
+                }
+                GuiEvent::ThreadsFlushed => {
+                    self.windows_threads_flushed = true;
+                    #[cfg(windows)]
+                    if self.windows_settings_flushed {
+                        self.finish_windows_quit(ctx);
+                        break;
+                    }
                 }
                 GuiEvent::StartupThreadsLoaded { .. } | GuiEvent::SyncThreadsUpdated { .. } => {}
                 GuiEvent::LocalHistoryLoaded { request, thread } => {
@@ -5344,6 +5378,7 @@ impl ZaloGuiApp {
                     if let Some(page) = thread {
                         ensure_cjk_font(ctx, thread_texts(std::slice::from_ref(&page)));
                         crate::chat::merge_thread_into(selected, page, true);
+                        self.force_scroll_to_bottom = true;
                     } else {
                         self.local_history_failed = true;
                         self.show_toast(
@@ -5794,13 +5829,11 @@ impl ZaloGuiApp {
                             }
                         }
                         if startup_summaries && active_tid.is_empty() {
-                            self.selected_thread_index = startup_selected_thread_index(
-                                &self.threads,
-                                &self.settings.hidden_threads,
-                            )
-                            .unwrap_or(0);
-                        } else if self.selected_thread_index >= self.threads.len() {
-                            self.selected_thread_index = self.threads.len().saturating_sub(1);
+                            self.selected_thread_index = usize::MAX;
+                        } else if self.selected_thread_index != usize::MAX
+                            && self.selected_thread_index >= self.threads.len()
+                        {
+                            self.selected_thread_index = usize::MAX;
                         }
                         // A merge may bring a stale history total; the event ledger is authoritative.
                         if !self.reaction_inbox.is_empty() {
@@ -5880,7 +5913,7 @@ impl ZaloGuiApp {
                     self.hydrating_threads.clear();
                     self.local_history_request = None;
                     self.local_history_failed = false;
-                    self.selected_thread_index = 0;
+                    self.selected_thread_index = usize::MAX;
         self.local_history_request = None;
         self.local_history_failed = false;
                     if let Ok(mut watch) = VANISH_THREADS.lock() {
@@ -5977,7 +6010,7 @@ impl ZaloGuiApp {
                     self.user_avatar = avatar;
                     self.threads = threads;
                     self.refresh_vanish_watch();
-                    self.selected_thread_index = 0;
+                    self.selected_thread_index = usize::MAX;
                     self.local_history_request = None;
                     self.local_history_failed = false;
                     self.status_msg = format!("Đã chuyển sang tài khoản {name}");
@@ -8098,6 +8131,16 @@ impl eframe::App for ZaloGuiApp {
                     "[{ts}] UNEXPECTED_EXIT: eframe on_exit called while allow_quit=false"
                 );
             }
+        }
+        if !self.windows_threads_flushed
+            && crate::account_manager::is_safe_uin(&self.user_uin)
+            && self.user_uin == crate::account_manager::active_uin()
+        {
+            let db_path = crate::store::db_path_for_account(&self.user_uin);
+            if let Ok(mut store) = crate::store::MessageStore::open(&db_path) {
+                let _ = crate::store::persist_threads(&mut store, &self.threads);
+            }
+            crate::chat::save_threads_cache_for(&self.user_uin, &self.threads);
         }
         #[cfg(windows)]
         drop(self.windows_tray.take());
@@ -10526,7 +10569,7 @@ impl ZaloGuiApp {
         }
         self.reset_archived_chat_state(None);
         self.threads.clear();
-        self.selected_thread_index = 0;
+        self.selected_thread_index = usize::MAX;
         self.local_history_request = None;
         self.local_history_failed = false;
         self.clear_pending_texture_uploads();
@@ -11021,7 +11064,7 @@ impl ZaloGuiApp {
         }
     }
 
-    /// Begin Windows app shutdown with best-effort call cleanup and bounded settings flush.
+    /// Begin Windows app shutdown with best-effort call cleanup and bounded settings/threads flush.
     #[cfg(windows)]
     fn begin_windows_quit(&mut self, ctx: &egui::Context) {
         if self.windows_quit_deadline_secs.is_some() {
@@ -11032,7 +11075,24 @@ impl ZaloGuiApp {
             let _ = tx.send(WorkerCmd::EndCall);
         }
         self.settings.save();
-        if worker::flush_app_settings() {
+        let wait_settings = worker::flush_app_settings();
+        let wait_threads = if !self.user_uin.is_empty() {
+            WORKER_TX
+                .get()
+                .map(|tx| {
+                    tx.send(WorkerCmd::FlushThreads {
+                        uin: self.user_uin.clone(),
+                        threads: self.threads.clone(),
+                    })
+                    .is_ok()
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        self.windows_settings_flushed = !wait_settings;
+        self.windows_threads_flushed = !wait_threads;
+        if wait_settings || wait_threads {
             let timeout_secs = 2.0_f64;
             let now_ui = ctx.input(|i| i.time);
             self.windows_quit_deadline_secs = Some(now_ui + timeout_secs);

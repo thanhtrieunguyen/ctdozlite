@@ -1915,7 +1915,11 @@ pub fn merge_thread_into(
     }
 
     target.messages.retain(|m| m.text != "sendBubbleMessage");
+    for m in target.messages.iter_mut() {
+        m.ts = crate::store::normalize_ts_ms(m.ts);
+    }
     target.messages.sort_by_key(|m| m.ts);
+    target.refresh_sidebar_presentation();
 
     let mut latest_incoming_ts = 0i64;
     for m in target.messages.iter() {
@@ -8265,7 +8269,7 @@ async fn poll_messages_and_previews(
     s: &Session,
     state: &mut PollState,
     threads: &mut Vec<Thread>,
-    preload_group_history: bool,
+    preload_all_groups: bool,
 ) -> Result<()> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
@@ -8310,31 +8314,35 @@ async fn poll_messages_and_previews(
             merge_previews_for_account(threads, &preview_resp, self_uin.as_deref());
         }
     }
-    if preload_group_history {
-        let send2me_id = s
-            .login
-            .as_ref()
-            .map(|l| l.send2me_id.clone())
-            .unwrap_or_default();
-        if !send2me_id.is_empty() {
-            if let Ok(cm_resp) = get_cloud_messages(s, &send2me_id, "0", false, 50).await {
-                if let Some(t) = threads.iter_mut().find(|t| t.id == send2me_id) {
-                    merge_group_history(t, &cm_resp);
-                } else {
-                    merge_previews_for_account(threads, &cm_resp, self_uin.as_deref());
-                }
+    // Sync Cloud của tôi (`send2me_id`) via `/api/cm/getrecentv2` so offline
+    // messages arrive immediately on startup even when `preload_all_groups` is false.
+    let send2me_id = s
+        .login
+        .as_ref()
+        .map(|l| l.send2me_id.clone())
+        .unwrap_or_default();
+    if !send2me_id.is_empty() {
+        if let Ok(cm_resp) = get_cloud_messages(s, &send2me_id, "0", false, 50).await {
+            if let Some(t) = threads.iter_mut().find(|t| t.id == send2me_id) {
+                merge_group_history(t, &cm_resp);
+            } else {
+                merge_previews_for_account(threads, &cm_resp, self_uin.as_deref());
             }
         }
-        let group_ids: Vec<String> = threads
-            .iter()
-            .filter(|t| t.is_group && !t.id.is_empty())
-            .map(|t| t.id.clone())
-            .collect();
-        for gid in group_ids {
-            if let Ok(cm_resp) = get_cloud_messages(s, &gid, "0", false, 50).await {
-                if let Some(t) = threads.iter_mut().find(|t| t.id == gid) {
-                    merge_group_history(t, &cm_resp);
-                }
+    }
+    let mut group_candidates: Vec<(i64, String)> = threads
+        .iter()
+        .filter(|t| t.is_group && !t.id.is_empty())
+        .map(|t| (t.presentation.last_message_ts, t.id.clone()))
+        .collect();
+    if !preload_all_groups {
+        group_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        group_candidates.truncate(5);
+    }
+    for (_, gid) in group_candidates {
+        if let Ok(cm_resp) = get_cloud_messages(s, &gid, "0", false, 50).await {
+            if let Some(t) = threads.iter_mut().find(|t| t.id == gid) {
+                merge_group_history(t, &cm_resp);
             }
         }
     }

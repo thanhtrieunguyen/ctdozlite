@@ -2668,7 +2668,7 @@ pub async fn import_mobile_backup_container_with_checksum(
                     sender_name,
                     text: normalized.text,
                     msg_type: normalized.msg_type,
-                    ts,
+                    ts: crate::store::normalize_ts_ms(ts),
                     is_outgoing,
                     raw_json: normalized.raw_json,
                 });

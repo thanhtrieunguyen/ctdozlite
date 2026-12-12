@@ -308,6 +308,37 @@ pub fn cache_dir_for(uin: &str) -> PathBuf {
     cache_root().join(bucket)
 }
 
+/// Target drive entry presented in the "Chuyển Dữ liệu Zalo sang ổ đĩa khác" modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveOption {
+    pub root_path: PathBuf,
+    pub drive_letter: String,
+    pub volume_label: String,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub target_storage_dir: PathBuf,
+}
+
+pub fn format_drive_option_label(opt: &DriveOption) -> String {
+    let free = format_bytes(opt.free_bytes);
+    if opt.volume_label.trim().is_empty() {
+        format!("({}:) - {free} trống", opt.drive_letter)
+    } else {
+        format!("{} ({}:) - {free} trống", opt.volume_label.trim(), opt.drive_letter)
+    }
+}
+
+pub fn check_relocate_free_space(needed_bytes: u64, free_bytes: u64) -> Result<(), String> {
+    if needed_bytes > 0 && free_bytes < needed_bytes {
+        return Err(format!(
+            "Ổ đĩa đích không đủ dung lượng trống (cần {}, còn {} trống).",
+            format_bytes(needed_bytes),
+            format_bytes(free_bytes)
+        ));
+    }
+    Ok(())
+}
+
 /// Move `media/` and `cache/` from the previous storage root into `new_root`, then activate `new_root`.
 pub fn relocate_storage_root(new_root: &Path) -> Result<(), String> {
     std::fs::create_dir_all(new_root)
@@ -318,6 +349,12 @@ pub fn relocate_storage_root(new_root: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(&probe);
 
     let old_root = storage_root();
+    if canonicalize_for_compare(&old_root) != canonicalize_for_compare(new_root) {
+        let needed_bytes = dir_size(&old_root.join("media")) + dir_size(&old_root.join("cache"));
+        if let Some((_, free_bytes)) = disk_space_for_path(new_root) {
+            check_relocate_free_space(needed_bytes, free_bytes)?;
+        }
+    }
     relocate_storage_dirs(&old_root, new_root)?;
     set_storage_root(&new_root.display().to_string());
     Ok(())
@@ -780,14 +817,116 @@ fn dir_size(dir: &Path) -> u64 {
     total
 }
 
-fn extract_drive_label(path: &Path) -> String {
+pub fn drive_letter_of(path: &Path) -> Option<char> {
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let s = resolved.to_string_lossy();
     let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    if clean.len() >= 2 && clean.as_bytes()[1] == b':' {
-        return format!("({}:)", (clean.as_bytes()[0] as char).to_ascii_uppercase());
+    let bytes = clean.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return Some((bytes[0] as char).to_ascii_uppercase());
+    }
+    None
+}
+
+fn extract_drive_label(path: &Path) -> String {
+    if let Some(ch) = drive_letter_of(path) {
+        return format!("({ch}:)");
     }
     format!("({})", path.display())
+}
+
+pub fn filter_relocate_drives(drives: Vec<DriveOption>, current_root: &Path) -> Vec<DriveOption> {
+    let Some(cur) = drive_letter_of(current_root) else {
+        return drives;
+    };
+    let cur_str = cur.to_string();
+    drives
+        .into_iter()
+        .filter(|d| !d.drive_letter.eq_ignore_ascii_case(&cur_str))
+        .collect()
+}
+
+/// Enumerate available destination drives (excluding the drive currently holding `current_root`).
+pub fn list_relocate_drives(current_root: &Path) -> Vec<DriveOption> {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLogicalDriveStringsW(n_buffer_length: u32, lp_buffer: *mut u16) -> u32;
+            fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+            fn GetVolumeInformationW(
+                lp_root_path_name: *const u16,
+                lp_volume_name_buffer: *mut u16,
+                n_volume_name_size: u32,
+                lp_volume_serial_number: *mut u32,
+                lp_maximum_component_length: *mut u32,
+                lp_file_system_flags: *mut u32,
+                lp_file_system_name_buffer: *mut u16,
+                n_file_system_name_size: u32,
+            ) -> i32;
+        }
+        const DRIVE_REMOVABLE: u32 = 2;
+        const DRIVE_FIXED: u32 = 3;
+
+        let mut buf = vec![0u16; 512];
+        let len = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) } as usize;
+        if len == 0 || len > buf.len() {
+            return Vec::new();
+        }
+        let mut drives = Vec::new();
+        for slice in buf[..len].split(|&c| c == 0) {
+            if slice.is_empty() {
+                continue;
+            }
+            let mut wide: Vec<u16> = slice.to_vec();
+            wide.push(0);
+            let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
+            if drive_type != DRIVE_FIXED && drive_type != DRIVE_REMOVABLE {
+                continue;
+            }
+            let root_str = String::from_utf16_lossy(slice);
+            let root_path = PathBuf::from(&root_str);
+            let Some(letter) = drive_letter_of(&root_path) else {
+                continue;
+            };
+            let Some((total_bytes, free_bytes)) = disk_space_for_path(&root_path) else {
+                continue;
+            };
+            let mut vol_buf = [0u16; 256];
+            let ok_vol = unsafe {
+                GetVolumeInformationW(
+                    wide.as_ptr(),
+                    vol_buf.as_mut_ptr(),
+                    vol_buf.len() as u32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            let volume_label = if ok_vol != 0 {
+                let nul = vol_buf.iter().position(|&c| c == 0).unwrap_or(vol_buf.len());
+                String::from_utf16_lossy(&vol_buf[..nul]).trim().to_string()
+            } else {
+                String::new()
+            };
+            drives.push(DriveOption {
+                target_storage_dir: root_path.join("ctdozlite_data"),
+                root_path,
+                drive_letter: letter.to_string(),
+                volume_label,
+                free_bytes,
+                total_bytes,
+            });
+        }
+        filter_relocate_drives(drives, current_root)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = current_root;
+        Vec::new()
+    }
 }
 
 fn disk_space_for_path(path: &Path) -> Option<(u64, u64)> {

@@ -2923,14 +2923,15 @@ impl ZaloGuiApp {
                             .map_or(0, |t| t.messages.len());
                         // Startup/refresh only preloads `PRELOAD_MSGS` (20) messages per thread;
                         // hydrate deeper once from SQLite (and cloud for groups/Cloud) on first open.
-                        let needs_history = crate::history_sync::should_auto_hydrate_thread(
-                            switched_thread,
-                            current_len,
-                            crate::store::MessageStore::PRELOAD_MSGS,
-                            self.hydrated_threads.contains(&tid)
-                                || self.hydrating_threads.contains(&tid),
-                            self.history_reached_start.contains(&tid),
-                        );
+                        let needs_history = self.local_history_request.is_none()
+                            && crate::history_sync::should_auto_hydrate_thread(
+                                switched_thread,
+                                current_len,
+                                crate::store::MessageStore::PRELOAD_MSGS,
+                                self.hydrated_threads.contains(&tid)
+                                    || self.hydrating_threads.contains(&tid),
+                                self.history_reached_start.contains(&tid),
+                            );
                         if needs_history {
                             if let Some(tx) = WORKER_TX.get() {
                                 if tx
