@@ -840,6 +840,10 @@ pub enum WorkerCmd {
         epoch: u64,
         threads: Vec<Thread>,
     },
+    FlushThreads {
+        uin: String,
+        threads: Vec<Thread>,
+    },
     CheckForUpdates {
         silent: bool,
     },
@@ -1750,65 +1754,11 @@ fn clear_thread_and_legacy_caches_in(data_dir: &std::path::Path) {
     crate::account_manager::remove_legacy_shared_caches_in(data_dir);
 }
 
-/// Clear in-memory thread caches, history sync state, legacy root caches, and poll cursors.
-async fn reset_poll_and_thread_caches(
-    poll_state: &tokio::sync::Mutex<crate::chat::PollState>,
-    ctrl_poll_state: &tokio::sync::Mutex<crate::call::CtrlPollState>,
-) {
-    clear_thread_and_legacy_caches_in(std::path::Path::new("."));
-    bump_poll_reset_epoch();
-    {
-        let mut ps = poll_state.lock().await;
-        *ps = crate::chat::PollState::default();
-    }
-    {
-        let mut cps = ctrl_poll_state.lock().await;
-        *cps = crate::call::CtrlPollState::default();
-    }
-}
-
-/// Reset worker session state, cached thread lists, legacy root caches, and poll cursors.
-async fn reset_worker_session_state(
-    session: &tokio::sync::Mutex<Session>,
-    poll_state: &tokio::sync::Mutex<crate::chat::PollState>,
-    ctrl_poll_state: &tokio::sync::Mutex<crate::call::CtrlPollState>,
-) {
-    reset_archived_chat_version();
-    {
-        let mut s = session.lock().await;
-        s.logout();
-    }
-    reset_poll_and_thread_caches(poll_state, ctrl_poll_state).await;
-}
-
-/// Clear call session, caches, active identity, memory session, and disk credentials under
-/// `data_dir`, then emit `GuiEvent::ForgotLockSignedOut` immediately without waiting on
-/// 35-second HTTP long-poll mutexes.
-#[allow(clippy::too_many_arguments)]
-async fn forget_lock_and_sign_out_all_in(
-    data_dir: &std::path::Path,
-    current_qr_task: &mut Option<tokio::task::JoinHandle<()>>,
-    current_password_task: &mut Option<tokio::task::JoinHandle<()>>,
-    call_bridge: &crate::call::CallBridge,
-    session: &tokio::sync::Mutex<Session>,
+/// Bump poll epoch and clear poll cursors without blocking on 35s long-poll mutexes.
+fn schedule_poll_cursor_reset(
     poll_state: &std::sync::Arc<tokio::sync::Mutex<crate::chat::PollState>>,
     ctrl_poll_state: &std::sync::Arc<tokio::sync::Mutex<crate::call::CtrlPollState>>,
-    gui_tx: &GuiTx,
-    egui_ctx: &egui::Context,
 ) {
-    QR_LOGIN_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
-    abort_pending_login_tasks(current_qr_task, current_password_task);
-    clear_thread_and_legacy_caches_in(data_dir);
-    call_bridge.end_call();
-    crate::account_manager::set_active_uin("");
-    reset_archived_chat_version();
-    {
-        let mut s = session.lock().await;
-        s.logout();
-    }
-    let _ = crate::account_manager::wipe_all_saved_session_credentials_in(data_dir);
-    crate::background_accounts::request_reconcile();
-
     let reset_epoch = bump_poll_reset_epoch();
     let poll_cleared = if let Ok(mut ps) = poll_state.try_lock() {
         *ps = crate::chat::PollState::default();
@@ -1840,6 +1790,60 @@ async fn forget_lock_and_sign_out_all_in(
             }
         });
     }
+}
+
+/// Clear in-memory thread caches, history sync state, legacy root caches, and poll cursors.
+fn reset_poll_and_thread_caches(
+    poll_state: &std::sync::Arc<tokio::sync::Mutex<crate::chat::PollState>>,
+    ctrl_poll_state: &std::sync::Arc<tokio::sync::Mutex<crate::call::CtrlPollState>>,
+) {
+    clear_thread_and_legacy_caches_in(std::path::Path::new("."));
+    schedule_poll_cursor_reset(poll_state, ctrl_poll_state);
+}
+
+/// Reset worker session state, cached thread lists, legacy root caches, and poll cursors.
+async fn reset_worker_session_state(
+    session: &tokio::sync::Mutex<Session>,
+    poll_state: &std::sync::Arc<tokio::sync::Mutex<crate::chat::PollState>>,
+    ctrl_poll_state: &std::sync::Arc<tokio::sync::Mutex<crate::call::CtrlPollState>>,
+) {
+    reset_archived_chat_version();
+    {
+        let mut s = session.lock().await;
+        s.logout();
+    }
+    reset_poll_and_thread_caches(poll_state, ctrl_poll_state);
+}
+
+/// Clear call session, caches, active identity, memory session, and disk credentials under
+/// `data_dir`, then emit `GuiEvent::ForgotLockSignedOut` immediately without waiting on
+/// 35-second HTTP long-poll mutexes.
+#[allow(clippy::too_many_arguments)]
+async fn forget_lock_and_sign_out_all_in(
+    data_dir: &std::path::Path,
+    current_qr_task: &mut Option<tokio::task::JoinHandle<()>>,
+    current_password_task: &mut Option<tokio::task::JoinHandle<()>>,
+    call_bridge: &crate::call::CallBridge,
+    session: &tokio::sync::Mutex<Session>,
+    poll_state: &std::sync::Arc<tokio::sync::Mutex<crate::chat::PollState>>,
+    ctrl_poll_state: &std::sync::Arc<tokio::sync::Mutex<crate::call::CtrlPollState>>,
+    gui_tx: &GuiTx,
+    egui_ctx: &egui::Context,
+) {
+    QR_LOGIN_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    abort_pending_login_tasks(current_qr_task, current_password_task);
+    clear_thread_and_legacy_caches_in(data_dir);
+    call_bridge.end_call();
+    crate::account_manager::set_active_uin("");
+    reset_archived_chat_version();
+    {
+        let mut s = session.lock().await;
+        s.logout();
+    }
+    let _ = crate::account_manager::wipe_all_saved_session_credentials_in(data_dir);
+    crate::background_accounts::request_reconcile();
+
+    schedule_poll_cursor_reset(poll_state, ctrl_poll_state);
 
     let _ = gui_tx.send(GuiEvent::ForgotLockSignedOut);
     egui_ctx.request_repaint();
@@ -2061,6 +2065,44 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     tokio::sync::mpsc::unbounded_channel::<ArchivedStatusMutationCmd>();
                 let (archived_update_tx, archived_update_rx) =
                     tokio::sync::mpsc::unbounded_channel::<ArchivedThreadMutationCmd>();
+                let (persist_tx, persist_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<(String, Vec<Thread>, bool)>();
+                {
+                    let gui_tx_persist = gui_tx.clone();
+                    let ctx_persist = egui_ctx.clone();
+                    tokio::spawn(crate::chat::process_fifo_channel(
+                        persist_rx,
+                        move |(uin, threads_snapshot, is_flush): (String, Vec<Thread>, bool)| {
+                            let gui_tx_done = gui_tx_persist.clone();
+                            let ctx_done = ctx_persist.clone();
+                            async move {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    if !uin.is_empty() && uin == crate::account_manager::active_uin()
+                                    {
+                                        let db_path = crate::store::db_path_for_account(&uin);
+                                        if let Ok(mut store) =
+                                            crate::store::MessageStore::open(&db_path)
+                                        {
+                                            let _ = crate::store::persist_threads(
+                                                &mut store,
+                                                &threads_snapshot,
+                                            );
+                                        }
+                                        crate::chat::save_threads_cache_for(
+                                            &uin,
+                                            &threads_snapshot,
+                                        );
+                                    }
+                                })
+                                .await;
+                                if is_flush {
+                                    let _ = gui_tx_done.send(GuiEvent::ThreadsFlushed);
+                                    ctx_done.request_repaint();
+                                }
+                            }
+                        },
+                    ));
+                }
                 {
                     let session_status = session.clone();
                     let gui_tx_status = gui_tx.clone();
@@ -3289,16 +3331,21 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 ));
                 let backup_image_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
                 let (persist_tx, persist_rx) =
-                    std::sync::mpsc::channel::<(String, u64, Vec<Thread>)>();
+                    std::sync::mpsc::channel::<(String, u64, Vec<Thread>, bool)>();
+                let persist_gui_tx = gui_tx.clone();
+                let persist_ctx = egui_ctx.clone();
                 let _ = std::thread::Builder::new()
                     .name("persist-threads".into())
                     .spawn(move || {
-                        while let Ok((mut uin, mut epoch, mut snapshot)) = persist_rx.recv() {
-                            while let Ok((next_uin, next_epoch, next_snapshot)) =
+                        while let Ok((mut uin, mut epoch, mut snapshot, mut flush)) =
+                            persist_rx.recv()
+                        {
+                            while let Ok((next_uin, next_epoch, next_snapshot, next_flush)) =
                                 persist_rx.try_recv()
                             {
                                 if next_uin == uin && next_epoch == epoch {
                                     snapshot = next_snapshot;
+                                    flush |= next_flush;
                                 } else {
                                     if crate::account_manager::is_safe_uin(&uin)
                                         && uin == crate::account_manager::active_uin()
@@ -3310,9 +3357,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             true,
                                         );
                                     }
+                                    if flush {
+                                        let _ = persist_gui_tx.send(GuiEvent::ThreadsFlushed);
+                                        persist_ctx.request_repaint();
+                                    }
                                     uin = next_uin;
                                     epoch = next_epoch;
                                     snapshot = next_snapshot;
+                                    flush = next_flush;
                                 }
                             }
                             if crate::account_manager::is_safe_uin(&uin)
@@ -3324,6 +3376,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     &snapshot,
                                     true,
                                 );
+                            }
+                            if flush {
+                                let _ = persist_gui_tx.send(GuiEvent::ThreadsFlushed);
+                                persist_ctx.request_repaint();
                             }
                         }
                     });
@@ -3440,7 +3496,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             {
                                 continue;
                             }
-                            let _ = persist_tx.send((uin, epoch, threads_snapshot));
+                            let _ = persist_tx.send((uin, epoch, threads_snapshot, false));
+                        }
+                        WorkerCmd::FlushThreads {
+                            uin,
+                            threads: threads_snapshot,
+                        } => {
+                            let epoch = crate::account_manager::account_epoch();
+                            if persist_tx
+                                .send((uin, epoch, threads_snapshot, true))
+                                .is_err()
+                            {
+                                let _ = gui_tx.send(GuiEvent::ThreadsFlushed);
+                                egui_ctx.request_repaint();
+                            }
                         }
                         WorkerCmd::Logout => {
                             if let Some(operation) = backup_operation.take() {
@@ -3483,7 +3552,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         }
                         WorkerCmd::SwitchAccount { target_uin } => {
                             if crate::account_manager::is_saved_account_expired(&target_uin) {
-                                let _ = gui_tx.send(GuiEvent::StatusUpdate(
+                                let _ = gui_tx.send(GuiEvent::AccountSwitchFailed(
                                     "Phiên đăng nhập của tài khoản này đã hết hạn — vui lòng quét mã QR để đăng nhập lại".into(),
                                 ));
                                 egui_ctx.request_repaint();
@@ -3523,7 +3592,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 if s.load_from_file("session.json").is_ok() {
                                     if s.is_expired_marked() {
                                         s.logout();
-                                        let _ = gui_tx.send(GuiEvent::StatusUpdate(
+                                        let _ = gui_tx.send(GuiEvent::AccountSwitchFailed(
                                             "Phiên đăng nhập của tài khoản này đã hết hạn — vui lòng quét mã QR để đăng nhập lại".into(),
                                         ));
                                         egui_ctx.request_repaint();
@@ -3537,9 +3606,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let epoch = crate::account_manager::account_epoch();
                                     reset_archived_chat_version();
                                     drop(s);
-                                    bump_poll_reset_epoch();
-                                    *poll_state.lock().await = crate::chat::PollState::default();
-                                    *ctrl_poll_state.lock().await = crate::call::CtrlPollState::default();
+                                    schedule_poll_cursor_reset(&poll_state, &ctrl_poll_state);
                                     crate::background_accounts::request_reconcile();
                                     let threads = tokio::task::spawn_blocking({
                                         let uin = uin.clone();
@@ -4611,6 +4678,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         if let Ok(mut store) = crate::store::MessageStore::open(&db_path) {
                                             if store.ensure_storage_owner(&refresh_uin).is_ok() {
                                                 let _ = store.hydrate_thread_summaries(&mut list);
+                                                let _ = store.hydrate_threads(
+                                                    &mut list,
+                                                    crate::store::MessageStore::PRELOAD_MSGS,
+                                                );
                                             }
                                         }
                                     });
@@ -9484,6 +9555,53 @@ mod streaming_download_tests {
 
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod poll_reset_tests {
+    use super::*;
+
+    #[test]
+    fn schedule_poll_cursor_reset_does_not_block_when_long_poll_holds_locks() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let default_ps_id = crate::chat::PollState::default().last_action_id;
+            let default_cps_id = crate::call::CtrlPollState::default().last_action_id;
+            let poll_state = std::sync::Arc::new(tokio::sync::Mutex::new(
+                crate::chat::PollState {
+                    last_action_id: "stale-chat-cursor".into(),
+                    ..Default::default()
+                },
+            ));
+            let ctrl_poll_state = std::sync::Arc::new(tokio::sync::Mutex::new(
+                crate::call::CtrlPollState {
+                    last_action_id: "stale-ctrl-cursor".into(),
+                    ..Default::default()
+                },
+            ));
+
+            let ps_guard = poll_state.lock().await;
+            let cps_guard = ctrl_poll_state.lock().await;
+
+            schedule_poll_cursor_reset(&poll_state, &ctrl_poll_state);
+
+            drop(ps_guard);
+            drop(cps_guard);
+
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let ps_id = poll_state.lock().await.last_action_id.clone();
+                    let cps_id = ctrl_poll_state.lock().await.last_action_id.clone();
+                    if ps_id == default_ps_id && cps_id == default_cps_id {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("spawned cursor reset completes after long-poll guards drop");
+        });
     }
 }
 

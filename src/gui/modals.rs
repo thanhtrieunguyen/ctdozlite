@@ -5774,24 +5774,11 @@ impl ZaloGuiApp {
             }
         }
         if pick_storage_root {
-            match pick_native_folder_dialog_result("Chọn vị trí lưu trữ dữ liệu Zalo (Media & Bộ nhớ đệm)") {
-                FolderPick::Picked(dir_path) => {
-                    match crate::storage_manager::relocate_storage_root(&dir_path) {
-                        Ok(()) => {
-                            self.settings.storage_root = dir_path.display().to_string();
-                            self.settings.save();
-                            crate::storage_manager::trigger_scan();
-                            self.show_toast(format!(
-                                "✅ Đã chuyển vị trí lưu trữ sang: {}",
-                                dir_path.display()
-                            ));
-                        }
-                        Err(e) => self.show_toast(format!("⚠️ {e}")),
-                    }
-                }
-                FolderPick::LaunchFailed(e) => self.show_toast(format!("⚠️ {e}")),
-                FolderPick::Cancelled => {}
-            }
+            let current = crate::storage_manager::storage_root();
+            self.relocate_drive_options = crate::storage_manager::list_relocate_drives(&current);
+            self.relocate_selected_drive_idx = 0;
+            self.relocate_error = None;
+            self.relocate_storage_modal_open = true;
         }
         if clear_cache_now {
             let freed = crate::storage_manager::clear_all_caches();
@@ -5894,12 +5881,253 @@ impl ZaloGuiApp {
             self.show_toast("Đã lưu cấu hình mẫu autoreply_rules.json");
         }
 
-        if !open {
+        if !open && !self.relocate_in_progress {
             self.settings_modal_open = false;
             self.settings.save();
         }
         if !self.settings_modal_open || self.settings_tab != SettingsTab::Privacy {
             self.app_lock_ui.reset_settings_drafts();
+        }
+        self.render_relocate_storage_modal(ctx, pal);
+    }
+
+    fn start_relocate_storage(&mut self, dest_dir: std::path::PathBuf) {
+        if self.relocate_in_progress {
+            return;
+        }
+        self.relocate_in_progress = true;
+        self.relocate_error = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.relocate_result_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = crate::storage_manager::relocate_storage_root(&dest_dir).map(|()| dest_dir);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn render_relocate_storage_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if let Some(rx) = self.relocate_result_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(dest_path)) => {
+                    self.relocate_in_progress = false;
+                    self.relocate_storage_modal_open = false;
+                    self.settings.storage_root = dest_path.display().to_string();
+                    self.settings.save();
+                    crate::storage_manager::trigger_scan();
+                    self.show_toast(format!(
+                        "✅ Đã chuyển vị trí lưu trữ sang: {}",
+                        dest_path.display()
+                    ));
+                    return;
+                }
+                Ok(Err(err)) => {
+                    self.relocate_in_progress = false;
+                    self.relocate_error = Some(err);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.relocate_result_rx = Some(rx);
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.relocate_in_progress = false;
+                    self.relocate_error = Some("Tiến trình chuyển dữ liệu bị gián đoạn.".to_string());
+                }
+            }
+        }
+
+        if !self.relocate_storage_modal_open {
+            return;
+        }
+
+        let mw = (ctx.screen_rect().width() - 32.0).clamp(320.0, 420.0);
+        let mut close_modal = false;
+        let mut start_drive_dir: Option<std::path::PathBuf> = None;
+        let mut pick_custom_folder = false;
+
+        egui::Window::new("relocate_storage_modal_win")
+            .id(Id::new("relocate_storage_modal_win"))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(mw, 0.0))
+            .frame(
+                egui::Frame::none()
+                    .fill(pal.bg_elevated)
+                    .stroke(Stroke::new(1.2_f32, pal.border))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(Margin::same(18.0)),
+            )
+            .show(ctx, |ui| {
+                let iw = (mw - 36.0).max(240.0);
+                ui.set_min_width(iw);
+                ui.set_max_width(iw);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Chuyển Dữ liệu Zalo sang ổ đĩa khác")
+                            .size(15.0)
+                            .color(pal.text_primary)
+                            .strong(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (cr, c_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                        if !self.relocate_in_progress && c_resp.hovered() {
+                            ui.painter().rect_filled(cr, Rounding::same(6.0), pal.bg_hover);
+                        }
+                        draw_lucide_icon(ui.painter(), cr.center(), lucide::X, 14.0, pal.text_secondary);
+                        if !self.relocate_in_progress
+                            && c_resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                        {
+                            close_modal = true;
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+
+                ui.label(
+                    RichText::new("Chuyển tới:")
+                        .size(12.8)
+                        .color(pal.text_secondary),
+                );
+                ui.add_space(4.0);
+
+                if self.relocate_drive_options.is_empty() {
+                    ui.label(
+                        RichText::new("Không tìm thấy ổ đĩa khác khả dụng. Bạn có thể chọn thư mục tùy chỉnh bên dưới.")
+                            .size(12.5)
+                            .color(pal.text_secondary),
+                    );
+                } else {
+                    let selected_idx = self
+                        .relocate_selected_drive_idx
+                        .min(self.relocate_drive_options.len().saturating_sub(1));
+                    let selected_text = self
+                        .relocate_drive_options
+                        .get(selected_idx)
+                        .map(crate::storage_manager::format_drive_option_label)
+                        .unwrap_or_default();
+
+                    ui.add_enabled_ui(!self.relocate_in_progress, |ui| {
+                        egui::ComboBox::from_id_salt("relocate_drive_combo")
+                            .width(iw)
+                            .selected_text(RichText::new(&selected_text).size(13.0).color(pal.text_primary))
+                            .show_ui(ui, |ui| {
+                                for (idx, opt) in self.relocate_drive_options.iter().enumerate() {
+                                    let lbl = crate::storage_manager::format_drive_option_label(opt);
+                                    let selected = idx == selected_idx;
+                                    if ui.selectable_label(selected, lbl).clicked() {
+                                        self.relocate_selected_drive_idx = idx;
+                                        self.relocate_error = None;
+                                    }
+                                }
+                            });
+                    });
+
+                    if let Some(opt) = self.relocate_drive_options.get(selected_idx) {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Thư mục lưu: {}",
+                                opt.target_storage_dir.display()
+                            ))
+                            .size(11.5)
+                            .color(pal.text_secondary),
+                        );
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.add_enabled_ui(!self.relocate_in_progress, |ui| {
+                    if ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new("Chọn thư mục khác...")
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(37, 115, 255)),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        pick_custom_folder = true;
+                    }
+                });
+
+                if let Some(err) = &self.relocate_error {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(format!("⚠️ {err}")).size(12.2).color(pal.danger));
+                }
+
+                ui.add_space(14.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let can_confirm =
+                        !self.relocate_in_progress && !self.relocate_drive_options.is_empty();
+                    let primary_lbl = if self.relocate_in_progress {
+                        "Đang chuyển..."
+                    } else {
+                        "Chuyển dữ liệu"
+                    };
+                    let primary_resp = ui.add_enabled(
+                        can_confirm,
+                        egui::Button::new(
+                            RichText::new(primary_lbl).size(13.0).color(Color32::WHITE).strong(),
+                        )
+                        .fill(if can_confirm {
+                            Color32::from_rgb(37, 115, 255)
+                        } else {
+                            pal.bg_hover
+                        })
+                        .rounding(Rounding::same(6.0))
+                        .min_size(Vec2::new(118.0, 32.0)),
+                    );
+                    if primary_resp
+                        .on_hover_cursor(if can_confirm {
+                            CursorIcon::PointingHand
+                        } else {
+                            CursorIcon::Default
+                        })
+                        .clicked()
+                    {
+                        if let Some(opt) = self
+                            .relocate_drive_options
+                            .get(self.relocate_selected_drive_idx)
+                        {
+                            start_drive_dir = Some(opt.target_storage_dir.clone());
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    if ui
+                        .add_enabled(
+                            !self.relocate_in_progress,
+                            egui::Button::new(
+                                RichText::new("Hủy").size(13.0).color(pal.text_primary),
+                            )
+                            .fill(settings_btn_fill_secondary(pal))
+                            .rounding(Rounding::same(6.0))
+                            .min_size(Vec2::new(68.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        close_modal = true;
+                    }
+                });
+            });
+
+        if close_modal && !self.relocate_in_progress {
+            self.relocate_storage_modal_open = false;
+            self.relocate_error = None;
+        } else if let Some(dest_dir) = start_drive_dir {
+            self.start_relocate_storage(dest_dir);
+        } else if pick_custom_folder && !self.relocate_in_progress {
+            match pick_native_folder_dialog_result("Chọn vị trí lưu trữ dữ liệu Zalo (Media & Bộ nhớ đệm)") {
+                FolderPick::Picked(dir_path) => self.start_relocate_storage(dir_path),
+                FolderPick::LaunchFailed(e) => self.relocate_error = Some(e),
+                FolderPick::Cancelled => {}
+            }
         }
     }
 
@@ -10314,15 +10542,19 @@ impl ZaloGuiApp {
                                                     "Phiên đăng nhập đã hết hạn trên máy chủ Zalo — hãy quét mã QR phía trên để đăng nhập lại",
                                                 );
                                             } else {
+                                                let is_switching = self.account_switch_in_flight;
+                                                let btn_label = if is_switching {
+                                                    if compact_btn { "…" } else { "Đang mở…" }
+                                                } else if compact_btn {
+                                                    "Mở"
+                                                } else {
+                                                    "Đăng nhập"
+                                                };
                                                 let login_btn = egui::Button::new(
-                                                    RichText::new(if compact_btn {
-                                                        "Mở"
-                                                    } else {
-                                                        "Đăng nhập"
-                                                    })
-                                                    .size(12.0)
-                                                    .color(pal.primary_fg)
-                                                    .strong(),
+                                                    RichText::new(btn_label)
+                                                        .size(12.0)
+                                                        .color(pal.primary_fg)
+                                                        .strong(),
                                                 )
                                                 .fill(pal.primary)
                                                 .rounding(Rounding::same(6.0))
@@ -10331,7 +10563,7 @@ impl ZaloGuiApp {
                                                     30.0,
                                                 ));
                                                 if ui
-                                                    .add(login_btn)
+                                                    .add_enabled(!is_switching, login_btn)
                                                     .on_hover_cursor(CursorIcon::PointingHand)
                                                     .on_hover_text("Đăng nhập ngay bằng phiên đã lưu")
                                                     .clicked()
@@ -10379,9 +10611,16 @@ impl ZaloGuiApp {
 
         if let Some(target_uin) = switch_to_uin {
             self.pending_add_account_uin = None;
+            self.account_switch_in_flight = true;
             self.status_msg = "Đang khôi phục phiên đăng nhập đã lưu…".into();
             if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::SwitchAccount { target_uin });
+                if tx.send(WorkerCmd::SwitchAccount { target_uin }).is_err() {
+                    self.account_switch_in_flight = false;
+                    self.show_toast("⚠️ Không thể gửi yêu cầu đăng nhập.");
+                }
+            } else {
+                self.account_switch_in_flight = false;
+                self.show_toast("⚠️ Không thể gửi yêu cầu đăng nhập.");
             }
         }
         if let Some(uin) = delete_uin {
